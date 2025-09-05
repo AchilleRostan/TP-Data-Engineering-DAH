@@ -1,7 +1,9 @@
 import os
 import pandas as pd
+import warnings
+warnings.filterwarnings("ignore")
 
-def agg_data(date):
+def enrich_data(date):
     product_path = os.path.join("data", "clean_data", "products", str(date.year), str(date.month), f"{str(date.day)}.csv")
     order_path = os.path.join("data", "clean_data", "orders", str(date.year), str(date.month), f"{str(date.day)}.csv")
     
@@ -9,31 +11,109 @@ def agg_data(date):
     df_order = pd.read_csv(order_path)
     
     # Calculer la quantité commandée par produit
-    commande = df_order.groupby(['product_id', 'order_date'])['quantity'].sum().reset_index()
+    order_qty = df_order.groupby(['product_id', 'order_date'])['quantity'].sum().reset_index()
+    
+    # Calculer le chiffre d'affaires par produit
+    revenue = df_order.groupby(['product_id', 'order_date']).apply(
+        lambda x: (x['quantity'] * x['price']).sum()
+    ).reset_index(name='daily_revenue')
+    
+    # Calculer le nombre total de commandes par produit
+    total_orders = df_order.groupby(['product_id', 'order_date'])['order_id'].nunique().reset_index(name='total_orders')
+    
     # Fusionner avec le stock initial
-    stock_journalier = pd.merge(df_product, commande, how='left', left_on='product_id', right_on='product_id')
-    stock_journalier['quantity'] = stock_journalier['quantity'].fillna(0)
-    stock_journalier['stock_journalier'] = stock_journalier['stock'] - stock_journalier['quantity']
-    stock_journalier['date'] = date.strftime("%Y-%m-%d")
+    daily_stock = pd.merge(df_product, order_qty, how='left', on='product_id')
+    daily_stock = pd.merge(daily_stock, revenue, how='left', on=['product_id', 'order_date'])
+    daily_stock = pd.merge(daily_stock, total_orders, how='left', on=['product_id', 'order_date'])
+    
+    # Remplir les valeurs manquantes
+    daily_stock['quantity'] = daily_stock['quantity'].fillna(0)
+    daily_stock['daily_revenue'] = daily_stock['daily_revenue'].fillna(0)
+    daily_stock['total_orders'] = daily_stock['total_orders'].fillna(0)
+    
+    # Calculer les métriques additionnelles
+    daily_stock['remaining_stock'] = daily_stock['stock'] - daily_stock['quantity']
+    daily_stock['stock_ratio'] = (daily_stock['remaining_stock'] / daily_stock['stock'] * 100).round(2)
+    daily_stock['avg_price_per_unit'] = (daily_stock['daily_revenue'] / daily_stock['quantity']).replace([float("inf"), float("nan")], 0).round(2)
+    daily_stock['date'] = date.strftime("%Y-%m-%d")
+    
+    # Contribution au chiffre d’affaires total
+    total_revenue_day = daily_stock['daily_revenue'].sum()
+    daily_stock['revenue_contribution'] = ((daily_stock['daily_revenue'] / total_revenue_day) * 100).round(2) if total_revenue_day > 0 else 0
+    
+    # Revenu cumulé par produit (jusqu’à la date)
+    cumulative_revenue = df_order.groupby('product_id').apply(
+        lambda x: (x['quantity'] * x['price']).sum()
+    ).reset_index(name='cumulative_revenue')
+    daily_stock = pd.merge(daily_stock, cumulative_revenue, how='left', on='product_id')
+    
+    # Stock turnover ratio (ventes / stock)
+    daily_stock['stock_turnover_ratio'] = (daily_stock['quantity'] / daily_stock['stock']).replace([float("inf"), float("nan")], 0).round(2)
+    
+    # Ajouter des indicateurs d'alerte
+    daily_stock['low_stock_alert'] = daily_stock['stock_ratio'] < 20
+    daily_stock['out_of_stock_risk'] = daily_stock['remaining_stock'] <= 0
+    daily_stock['high_demand_alert'] = daily_stock['revenue_contribution'] > 10  # produit majeur dans les ventes
     
     # Sélectionner les colonnes à exporter
-    out = stock_journalier[['product_id', 'product_name', 'stock', 'quantity', 'stock_journalier', 'date']]
+    out = daily_stock[[
+        'product_id', 'product_name', 'stock', 'quantity', 'remaining_stock',
+        'stock_ratio', 'daily_revenue', 'avg_price_per_unit', 'total_orders',
+        'revenue_contribution', 'cumulative_revenue', 'stock_turnover_ratio',
+        'low_stock_alert', 'out_of_stock_risk', 'high_demand_alert', 'date'
+    ]]
     
     out_path = os.path.join("data", "enrichi_data", "products", str(date.year), str(date.month), f"{str(date.day)}.csv")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     out.to_csv(out_path, index=False)
-    print(f"Stock journalier sauvegardé dans : {out_path}")
+    print(f"Enriched daily stock saved to: {out_path}")
+
+def suivi_clients(date):
+    # Chemins des fichiers du jour
+    clients_path = os.path.join("data", "clean_data", "clients", str(date.year), str(date.month), f"{str(date.day)}.csv")
+    orders_path = os.path.join("data", "clean_data", "orders", str(date.year), str(date.month), f"{str(date.day)}.csv")
+    
+    # Chargement des données
+    df_clients = pd.read_csv(clients_path)
+    df_orders = pd.read_csv(orders_path)
+    
+    # Clients ayant passé une commande ce jour-là
+    clients_actifs = df_orders['customer_id'].unique()
+    
+    # Nouveaux clients (présents dans le fichier du jour mais absents la veille)
+    # On suppose qu'il existe un fichier clients de la veille
+    from datetime import timedelta
+    veille = date - timedelta(days=1)
+    clients_veille_path = os.path.join("data", "clean_data", "clients", str(veille.year), str(veille.month), f"{str(veille.day)}.csv")
+    if os.path.exists(clients_veille_path):
+        df_clients_veille = pd.read_csv(clients_veille_path)
+        anciens_ids = set(df_clients_veille['customer_id'])
+    else:
+        anciens_ids = set()
+    df_clients['nouveau_client'] = ~df_clients['customer_id'].isin(anciens_ids)
+    
+    # Nombre de commandes et CA par client
+    stats = df_orders.groupby('customer_id').agg(
+        commandes=('order_id', 'count'),
+        ca=('price', lambda x: (x * df_orders.loc[x.index, 'quantity']).sum())
+    ).reset_index()
+    
+    # Fusion avec la liste des clients
+    suivi = pd.merge(df_clients, stats, how='left', left_on='customer_id', right_on='customer_id')
+    suivi['commandes'] = suivi['commandes'].fillna(0).astype(int)
+    suivi['ca'] = suivi['ca'].fillna(0)
+    suivi['actif'] = suivi['customer_id'].isin(clients_actifs)
+    suivi['date'] = date.strftime("%Y-%m-%d")
+    
+    # Sauvegarde
+    out_path = os.path.join("data", "suivi_clients", str(date.year), str(date.month))
+    os.makedirs(out_path, exist_ok=True)
+    suivi.to_csv(os.path.join(out_path, f"{str(date.day)}.csv"), index=False)
+    print(f"Suivi journalier sauvegardé dans : {os.path.join(out_path, f'{str(date.day)}.csv')}")
+
 
 if __name__ == "__main__":
     from datetime import datetime
     date_to_process = datetime.strptime("2024-05-10", "%Y-%m-%d")
-    agg_data(date_to_process)
-
-# if __name__ == "__main__":
-#     from datetime import datetime
-#     # Exemple d'exécution pour la date du 3 juin 2024
-#     date_to_process = datetime.strptime("2024-05-10", "%Y-%m-%d")
-
-#     #clean_clients_data(date_to_process)
-#     #clean_products_data(date_to_process)
-#     agg_data(date_to_process)
+    enrich_data(date_to_process)
+    suivi_clients(date_to_process)

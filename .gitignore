@@ -6,3 +6,4 @@ data/
 simple_auth_manager_passwords.json.generated
 logs/
 env
+src/dags/common/windy-bearing-419720-659d880dce36.json
